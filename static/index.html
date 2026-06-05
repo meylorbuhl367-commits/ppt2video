@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PPT 视频生成器</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="workspace">
+        <aside class="panel">
+          <div>
+            <p class="eyebrow">PPT Video Studio</p>
+            <h1>PPT 演讲视频生成器</h1>
+            <p class="subtle">上传带逐页演讲稿的 PPTX，生成页面、字幕和语音对齐的视频时间轴。</p>
+          </div>
+
+          <form id="uploadForm" class="dropzone">
+            <input id="pptxInput" name="pptx" type="file" accept=".pptx,.ppt" />
+            <div class="drop-copy">
+              <strong>选择 PPTX 文件</strong>
+              <span>演讲稿请放在每页备注区</span>
+            </div>
+            <button type="submit">分析文件</button>
+          </form>
+
+          <section class="voice-panel" aria-label="语音设置">
+            <label>
+              <span>讲述声音</span>
+              <select id="voicePreset">
+                <option value="female_friendly">女生 · 亲切</option>
+                <option value="female_mature">女生 · 成熟</option>
+                <option value="male_friendly">男生 · 亲切</option>
+                <option value="male_mature">男生 · 成熟</option>
+              </select>
+            </label>
+            <label>
+              <span>语速 <b id="rateValue">标准</b></span>
+              <input id="voiceRate" type="range" min="-30" max="30" step="5" value="0" />
+            </label>
+          </section>
+
+          <section class="voice-panel" aria-label="字幕样式">
+            <label>
+              <span>字幕字体</span>
+              <select id="subtitleFont">
+                <option value="yahei">微软雅黑</option>
+                <option value="simhei">黑体</option>
+                <option value="simsun">宋体</option>
+                <option value="kaiti">楷体</option>
+                <option value="arial">Arial</option>
+              </select>
+            </label>
+            <label>
+              <span>文字字号 <b id="subtitleSizeValue">34</b></span>
+              <input id="subtitleSize" type="range" min="22" max="56" step="2" value="34" />
+            </label>
+            <label>
+              <span>文字颜色</span>
+              <input id="subtitleTextColor" type="color" value="#ffffff" />
+            </label>
+            <label>
+              <span>字幕背景</span>
+              <input id="subtitleBg" type="color" value="#1f2937" />
+            </label>
+            <label>
+              <span>字幕透明度 <b id="subtitleOpacityValue">72%</b></span>
+              <input id="subtitleOpacity" type="range" min="20" max="95" step="5" value="72" />
+            </label>
+            <div class="subtitle-preview" id="subtitlePreview">
+              <span>字幕效果预览：页面、字幕和声音精准匹配</span>
+            </div>
+          </section>
+
+          <div class="status-grid" id="health"></div>
+
+          <button id="renderButton" class="primary" disabled>生成语音与视频</button>
+          <a id="downloadLink" class="download" hidden>下载视频</a>
+        </aside>
+
+        <section class="stage">
+          <div class="toolbar">
+            <div>
+              <strong id="jobTitle">等待上传</strong>
+              <span id="jobMeta">按真实音频时长回填字幕时间轴，视频画面会烧录当前字幕。</span>
+            </div>
+            <div class="tabs">
+              <button class="active" data-view="slides">页面</button>
+              <button data-view="timeline">时间轴</button>
+            </div>
+          </div>
+
+          <div id="warnings" class="warnings" hidden></div>
+          <div id="empty" class="empty">上传 PPTX 后，这里会显示逐页预览、演讲稿、字幕 cue 和时长。</div>
+          <div id="slides" class="slides"></div>
+          <div id="timeline" class="timeline" hidden></div>
+        </section>
+      </section>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
