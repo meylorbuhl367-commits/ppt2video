@@ -23,6 +23,10 @@
               <span>演讲稿请放在每页备注区</span>
             </div>
             <button type="submit">分析文件</button>
+            <div class="action-progress" id="analysisProgress" hidden>
+              <span>分析进度 0%</span>
+              <div><i></i></div>
+            </div>
           </form>
 
           <section class="voice-panel" aria-label="语音设置">
@@ -76,7 +80,15 @@
           <div class="status-grid" id="health"></div>
 
           <button id="renderButton" class="primary" disabled>生成语音与视频</button>
+          <div class="action-progress" id="renderProgress" hidden>
+            <span>生成进度 0%</span>
+            <div><i></i></div>
+          </div>
           <a id="downloadLink" class="download" hidden>下载视频</a>
+          <div class="action-progress" id="downloadProgress" hidden>
+            <span>下载进度 0%</span>
+            <div><i></i></div>
+          </div>
         </aside>
 
         <section class="stage">

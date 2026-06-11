@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ from typing import Any
 from urllib import request
 from xml.etree import ElementTree as ET
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +36,7 @@ DATA_DIR = ROOT / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 JOB_DIR = DATA_DIR / "jobs"
 VENDOR_DIR = ROOT / "vendor"
+_POWERPOINT_STATUS: tuple[bool, str] | None = None
 
 if VENDOR_DIR.exists():
     sys.path.insert(0, str(VENDOR_DIR))
@@ -63,24 +65,32 @@ VOICE_PRESETS = {
         "edge": "zh-CN-XiaoxiaoNeural",
         "azure": "zh-CN-XiaoxiaoNeural",
         "sapi": "Microsoft Huihui",
+        "style": "chat",
+        "pitch": "+1Hz",
     },
     "female_mature": {
         "label": "女生 · 成熟",
         "edge": "zh-CN-XiaoyiNeural",
         "azure": "zh-CN-XiaoyiNeural",
         "sapi": "Microsoft Huihui",
+        "style": "newscast",
+        "pitch": "-1Hz",
     },
     "male_friendly": {
         "label": "男生 · 亲切",
         "edge": "zh-CN-YunxiNeural",
         "azure": "zh-CN-YunxiNeural",
         "sapi": "Microsoft Zira",
+        "style": "chat",
+        "pitch": "+0Hz",
     },
     "male_mature": {
         "label": "男生 · 成熟",
-        "edge": "zh-CN-YunjianNeural",
-        "azure": "zh-CN-YunjianNeural",
+        "edge": "zh-CN-YunyangNeural",
+        "azure": "zh-CN-YunyangNeural",
         "sapi": "Microsoft Zira",
+        "style": "newscast",
+        "pitch": "-1Hz",
     },
 }
 
@@ -133,6 +143,58 @@ def text_from_xml(xml_bytes: bytes) -> str:
 
 def normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def clean_notes_text(value: str, slide_index: int) -> str:
+    text = normalize_text(value)
+    if not text:
+        return ""
+    escaped_index = re.escape(str(slide_index))
+    patterns = [
+        rf"\s+第\s*{escaped_index}\s*页\s*$",
+        rf"\s+Slide\s*{escaped_index}\s*$",
+        rf"\s+{escaped_index}\s*$",
+    ]
+    for pattern in patterns:
+        text = re.sub(pattern, "", text, flags=re.IGNORECASE).strip()
+    return text
+
+
+def readable_powerpoint_error(raw: str) -> str:
+    text = normalize_text(raw)
+    if not text:
+        return "PowerPoint 自动化启动失败。"
+    if "�" in text:
+        return "PowerPoint 自动化不可用：当前登录会话无法启动 PowerPoint COM。"
+    markers = [
+        "80070520",
+        "91493441-5A91-11CF-8700-00AA0060263B",
+        "PowerPoint.Application",
+        "ApplicationClass",
+        "COM",
+        "CLSID",
+    ]
+    if any(marker in text for marker in markers):
+        return "PowerPoint 自动化不可用：当前登录会话无法启动 PowerPoint COM。请先手动打开 PowerPoint 并完成登录/激活，或安装 LibreOffice 用于真实页面导出。"
+    if "New-Object" in text:
+        return "PowerPoint 自动化不可用：未能创建 PowerPoint.Application。请确认已安装桌面版 PowerPoint，或安装 LibreOffice。"
+    if len(text) > 160:
+        text = text[:160] + "..."
+    return text
+
+
+def readable_export_error(raw: str) -> str:
+    text = normalize_text(raw)
+    if not text:
+        return ""
+    if any(marker in text for marker in ["Traceback", "DisposedException", "Binary URP bridge", "AppData\\Local\\Temp"]):
+        return "LibreOffice 未能稳定逐页导出真实页面。"
+    if "�" in text:
+        text = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff：:，。,、. _\\/\-]+", "", text)
+    if len(text) > 120:
+        return "真实页面导出工具返回了不可用结果。"
+    text = text.replace("UNO 导出失败：", "UNO 导出失败：")
+    return text
 
 
 def split_sentences(text: str) -> list[str]:
@@ -215,7 +277,7 @@ def parse_pptx(pptx_path: Path) -> list[dict[str, str]]:
         slides = []
         for index, slide_path in enumerate(slide_paths(zf), start=1):
             body = text_from_xml(zf.read(slide_path)) if slide_path in zf.namelist() else ""
-            notes = notes_for_slide(zf, slide_path)
+            notes = clean_notes_text(notes_for_slide(zf, slide_path), index)
             title = split_sentences(body)[0][:42] if body else f"第 {index} 页"
             slides.append({"index": index, "title": title, "body_text": body, "notes": notes})
         return slides
@@ -281,9 +343,48 @@ def create_preview(job_id: str, slide: dict[str, str], out_dir: Path) -> str:
     return f"/data/jobs/{job_id}/{preview_path.name}"
 
 
-def try_export_powerpoint_previews(pptx_path: Path, job_id: str, out_dir: Path) -> bool:
+def powerpoint_com_status() -> tuple[bool, str]:
+    global _POWERPOINT_STATUS
+    if _POWERPOINT_STATUS is not None:
+        return _POWERPOINT_STATUS
     if not sys.platform.startswith("win") or not shutil.which("powershell"):
-        return False
+        _POWERPOINT_STATUS = (False, "当前环境不是 Windows PowerShell 自动化环境。")
+        return _POWERPOINT_STATUS
+    script = """
+$ErrorActionPreference = "Stop"
+$ppt = New-Object -ComObject PowerPoint.Application
+$ppt.Quit()
+""".strip()
+    script_file = Path(tempfile.gettempdir()) / f"ppt_video_detect_{uuid.uuid4().hex}.ps1"
+    try:
+        script_file.write_text(script, encoding="utf-8-sig")
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if result.returncode == 0:
+            _POWERPOINT_STATUS = (True, "")
+        else:
+            reason = readable_powerpoint_error(result.stderr or result.stdout)
+            _POWERPOINT_STATUS = (False, reason)
+    except (subprocess.SubprocessError, OSError) as exc:
+        _POWERPOINT_STATUS = (False, str(exc))
+    finally:
+        try:
+            script_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return _POWERPOINT_STATUS
+
+
+def try_export_powerpoint_previews(pptx_path: Path, job_id: str, out_dir: Path, expected_count: int) -> tuple[bool, str]:
+    if not sys.platform.startswith("win") or not shutil.which("powershell"):
+        return False, "当前环境不是 Windows PowerShell 自动化环境。"
     temp_out = Path(tempfile.gettempdir()) / f"ppt_video_export_{job_id}"
     temp_out.mkdir(parents=True, exist_ok=True)
     script_file = Path(tempfile.gettempdir()) / f"ppt_video_export_{job_id}.ps1"
@@ -301,24 +402,287 @@ $ppt.Quit()
 """.strip()
     try:
         script_file.write_text(script, encoding="utf-8-sig")
-        subprocess.run(
+        result = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_file)],
-            check=True,
+            check=False,
             timeout=180,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
+        if result.returncode != 0:
+            reason = readable_powerpoint_error((result.stderr or "") + " " + (result.stdout or ""))
+            return False, reason or "PowerPoint 页面导出命令执行失败。"
         exported = sorted(temp_out.glob("*.PNG")) + sorted(temp_out.glob("*.png"))
         if not exported:
-            return False
-        for index, image in enumerate(exported, start=1):
-            shutil.copyfile(image, out_dir / f"slide-{index:03}.png")
-        return True
-    except (subprocess.SubprocessError, OSError):
-        return False
+            return False, "PowerPoint 未导出任何页面图片。"
+        return align_exported_images(exported, expected_count, out_dir)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)
     finally:
         script_file.unlink(missing_ok=True)
         shutil.rmtree(temp_out, ignore_errors=True)
+
+
+def libreoffice_path() -> str | None:
+    candidates = [
+        os.environ.get("SOFFICE_PATH"),
+        shutil.which("soffice"),
+        shutil.which("libreoffice"),
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def libreoffice_program_dir() -> Path | None:
+    soffice = libreoffice_path()
+    return Path(soffice).parent if soffice else None
+
+
+def libreoffice_python_path() -> str | None:
+    program_dir = libreoffice_program_dir()
+    if not program_dir:
+        return None
+    python_path = program_dir / "python.exe"
+    return str(python_path) if python_path.exists() else None
+
+
+def wait_for_port(host: str, port: int, timeout: float = 15.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def image_mean_difference(left: Path, right: Path) -> float:
+    try:
+        with Image.open(left) as left_image, Image.open(right) as right_image:
+            left_small = left_image.convert("RGB").resize((160, 90))
+            right_small = right_image.convert("RGB").resize((160, 90))
+            diff = ImageChops.difference(left_small, right_small).convert("L")
+            return sum(diff.getdata()) / (160 * 90)
+    except OSError:
+        return 999.0
+
+
+def align_exported_images(exported: list[Path], expected_count: int, out_dir: Path) -> tuple[bool, str]:
+    images = list(exported)
+    removed: list[str] = []
+    index = 1
+    while index < len(images):
+        if image_mean_difference(images[index - 1], images[index]) < 0.5:
+            removed.append(images[index].name)
+            del images[index]
+            continue
+        index += 1
+    if len(images) < expected_count:
+        return False, f"真实页面只导出了 {len(images)} 张，PPT 备注页数为 {expected_count}。"
+    if len(images) > expected_count:
+        ignored_count = len(images) - expected_count
+        images = images[:expected_count]
+    else:
+        ignored_count = 0
+    for index in range(1, len(images)):
+        if image_mean_difference(images[index - 1], images[index]) < 0.5:
+            return False, f"真实页面导出序列存在连续重复页：第 {index} 张和第 {index + 1} 张。为避免页面与备注错位，已拒绝使用该导出结果。"
+    for index, image in enumerate(images, start=1):
+        shutil.copyfile(image, out_dir / f"slide-{index:03}.png")
+    detail_parts = []
+    if removed:
+        detail_parts.append(f"已移除重复导出页 {len(removed)} 张")
+    if ignored_count:
+        detail_parts.append(f"已忽略末尾额外导出页 {ignored_count} 张")
+    detail = "；".join(detail_parts)
+    detail = f"{detail}。" if detail else ""
+    return True, detail
+
+
+def preview_sequence_error(job_path: Path, expected_count: int) -> str:
+    images = [job_path / f"slide-{index:03}.png" for index in range(1, expected_count + 1)]
+    missing = [image.name for image in images if not image.exists()]
+    if missing:
+        return f"真实页面缺少图片：{', '.join(missing[:3])}。"
+    for index in range(1, len(images)):
+        if image_mean_difference(images[index - 1], images[index]) < 0.5:
+            return f"真实页面导出序列存在连续重复页：第 {index} 张和第 {index + 1} 张。"
+    return ""
+
+
+def rebuild_safe_previews(job_id: str, slides_raw: list[dict[str, str]], job_path: Path) -> None:
+    for image in job_path.glob("slide-*.png"):
+        try:
+            image.unlink()
+        except OSError:
+            pass
+    for slide in slides_raw:
+        create_preview(job_id, slide, job_path)
+
+
+def try_export_libreoffice_previews(pptx_path: Path, job_id: str, out_dir: Path, expected_count: int) -> tuple[bool, str]:
+    soffice = libreoffice_path()
+    if not soffice:
+        return False, "未找到 LibreOffice soffice.exe。"
+    temp_out = Path(tempfile.gettempdir()) / f"ppt_video_libreoffice_{job_id}"
+    temp_out.mkdir(parents=True, exist_ok=True)
+    temp_profile = Path(tempfile.gettempdir()) / f"ppt_video_lo_profile_{job_id}"
+    temp_profile.mkdir(parents=True, exist_ok=True)
+    uno_python = libreoffice_python_path()
+    uno_script = Path(tempfile.gettempdir()) / f"ppt_video_libreoffice_export_{job_id}.py"
+    port = 2083
+    try:
+        if uno_python:
+            uno_script.write_text(
+                r'''
+import pathlib
+import sys
+import uno
+from com.sun.star.beans import PropertyValue
+
+
+def prop(name, value):
+    item = PropertyValue()
+    item.Name = name
+    item.Value = value
+    return item
+
+
+def file_url(path):
+    return pathlib.Path(path).resolve().as_uri()
+
+
+pptx_path = sys.argv[1]
+out_dir = pathlib.Path(sys.argv[2])
+out_dir.mkdir(parents=True, exist_ok=True)
+
+local_ctx = uno.getComponentContext()
+resolver = local_ctx.ServiceManager.createInstanceWithContext(
+    "com.sun.star.bridge.UnoUrlResolver",
+    local_ctx,
+)
+ctx = resolver.resolve("uno:socket,host=127.0.0.1,port=2083;urp;StarOffice.ComponentContext")
+smgr = ctx.ServiceManager
+desktop = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", ctx)
+doc = desktop.loadComponentFromURL(file_url(pptx_path), "_blank", 0, (prop("Hidden", True),))
+try:
+    pages = doc.getDrawPages()
+    exporter = smgr.createInstanceWithContext("com.sun.star.drawing.GraphicExportFilter", ctx)
+    for index in range(pages.getCount()):
+        page = pages.getByIndex(index)
+        target = out_dir / f"slide-{index + 1:03}.png"
+        exporter.setSourceDocument(page)
+        exporter.filter((
+            prop("URL", file_url(target)),
+            prop("MediaType", "image/png"),
+            prop("PixelWidth", 1280),
+            prop("PixelHeight", 720),
+        ))
+finally:
+    doc.close(True)
+'''.strip(),
+                encoding="utf-8",
+            )
+            listener = subprocess.Popen(
+                [
+                    soffice,
+                    "--headless",
+                    f"--accept=socket,host=127.0.0.1,port={port};urp;StarOffice.ComponentContext",
+                    f"-env:UserInstallation={temp_profile.resolve().as_uri()}",
+                    "--norestore",
+                    "--nofirststartwizard",
+                    "--nodefault",
+                    "--nolockcheck",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                if not wait_for_port("127.0.0.1", port):
+                    uno_error = "LibreOffice UNO 服务没有在 15 秒内启动。"
+                else:
+                    result = subprocess.run(
+                        [uno_python, str(uno_script), str(pptx_path.resolve()), str(temp_out)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=180,
+                    )
+                    exported = sorted(temp_out.glob("slide-*.png"))
+                    if result.returncode == 0:
+                        aligned, align_message = align_exported_images(exported, expected_count, out_dir)
+                        if aligned:
+                            return True, align_message
+                        uno_error = align_message
+                    if result.returncode == 0:
+                        uno_error = uno_error or f"UNO 只导出了 {len(exported)} 张图片，PPT 共 {expected_count} 页。"
+                    else:
+                        uno_error = normalize_text((result.stderr or "") + " " + (result.stdout or ""))[:240]
+            finally:
+                listener.terminate()
+                try:
+                    listener.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    listener.kill()
+        else:
+            uno_error = "未找到 LibreOffice 自带 python.exe。"
+
+        result = subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--convert-to",
+                "png",
+                "--outdir",
+                str(temp_out),
+                str(pptx_path.resolve()),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        if result.returncode != 0:
+            reason = normalize_text((result.stderr or "") + " " + (result.stdout or ""))[:240]
+            return False, reason or "LibreOffice 页面导出命令执行失败。"
+        exported = sorted(temp_out.glob("*.PNG")) + sorted(temp_out.glob("*.png"))
+        aligned, align_message = align_exported_images(exported, expected_count, out_dir)
+        if aligned:
+            return True, align_message
+        prefix = f"UNO 导出失败：{uno_error} " if "uno_error" in locals() and uno_error else ""
+        return False, f"{prefix}{align_message}"
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)
+    finally:
+        try:
+            uno_script.unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(temp_out, ignore_errors=True)
+        shutil.rmtree(temp_profile, ignore_errors=True)
+
+
+def export_real_previews(pptx_path: Path, job_id: str, out_dir: Path, expected_count: int) -> tuple[bool, str, str]:
+    used, error = try_export_powerpoint_previews(pptx_path, job_id, out_dir, expected_count)
+    if used:
+        return True, "powerpoint", ""
+    powerpoint_error = error
+    used, error = try_export_libreoffice_previews(pptx_path, job_id, out_dir, expected_count)
+    if used:
+        return True, "libreoffice", ""
+    return False, "", f"PowerPoint：{powerpoint_error} LibreOffice：{error}"
 
 
 def dependencies() -> dict[str, Any]:
@@ -330,21 +694,19 @@ def dependencies() -> dict[str, Any]:
             ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
         except Exception:
             ffmpeg_path = None
-    office_path = (
-        os.environ.get("SOFFICE_PATH")
-        or shutil.which("soffice")
-        or shutil.which("libreoffice")
-    )
+    office_path = libreoffice_path()
+    powerpoint_ok, powerpoint_error = powerpoint_com_status()
     return {
         "ffmpeg": bool(ffmpeg_path),
         "ffmpeg_path": ffmpeg_path,
         "libreoffice": bool(office_path),
         "libreoffice_path": office_path,
+        "powerpoint_error": powerpoint_error,
         "azure_tts": bool(os.environ.get("AZURE_SPEECH_KEY") and os.environ.get("AZURE_SPEECH_REGION")),
         "edge_tts": import_available("edge_tts"),
         "sapi_tts": sys.platform.startswith("win") and bool(shutil.which("powershell")),
-        "powerpoint_export": sys.platform.startswith("win") and bool(shutil.which("powershell")),
-        "exact_slide_rendering": bool(office_path) or sys.platform.startswith("win"),
+        "powerpoint_export": powerpoint_ok,
+        "exact_slide_rendering": bool(office_path) or powerpoint_ok,
     }
 
 
@@ -463,7 +825,13 @@ def write_edge_wav(text: str, out_file: Path, options: dict[str, Any] | None = N
     async def save_mp3() -> None:
         import edge_tts
 
-        communicate = edge_tts.Communicate(text=text, voice=voice, rate=edge_rate(options["rate"]))
+        preset = voice_preset(options)
+        communicate = edge_tts.Communicate(
+            text=text,
+            voice=voice,
+            rate=edge_rate(options["rate"]),
+            pitch=preset.get("pitch", "+0Hz"),
+        )
         await communicate.save(str(mp3_file))
 
     try:
@@ -571,20 +939,36 @@ def render_subtitle_frame(source: Path, caption: str, target: Path, options: dic
     draw = ImageDraw.Draw(overlay)
     caption_font = font(options["font_size"], options["font_family"])
     lines = wrap_text(draw, caption, caption_font, width - 180)[:2]
-    line_height = max(38, round(width / 30))
-    box_height = 34 + line_height * max(1, len(lines))
+    if not lines:
+        lines = [""]
+    try:
+        ascent, descent = caption_font.getmetrics()
+        line_height = ascent + descent
+    except AttributeError:
+        line_height = round(options["font_size"] * 1.32)
+    line_gap = max(6, round(options["font_size"] * 0.18))
+    line_metrics = []
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=caption_font)
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+        line_metrics.append((bbox, text_width, text_height))
+    total_text_height = line_height * len(lines) + line_gap * max(0, len(lines) - 1)
+    vertical_padding = max(18, round(options["font_size"] * 0.56))
+    box_height = total_text_height + vertical_padding * 2
     left, right = 64, width - 64
     top, bottom = height - box_height - 36, height - 32
     alpha = round(255 * options["opacity"] / 100)
     draw.rounded_rectangle((left, top, right, bottom), radius=12, fill=(*hex_to_rgb(options["background"]), alpha))
     image = Image.alpha_composite(image, overlay)
     draw = ImageDraw.Draw(image)
-    y = top + 16
-    for line in lines or [""]:
-        bbox = draw.textbbox((0, 0), line, font=caption_font)
-        x = left + (right - left - (bbox[2] - bbox[0])) / 2
-        draw.text((x, y), line, fill=options["text_color"], font=caption_font)
-        y += line_height
+    y = top + ((bottom - top) - total_text_height) / 2
+    optical_offset = round(options["font_size"] * 0.08)
+    for line, (bbox, text_width, text_height) in zip(lines, line_metrics):
+        x = left + ((right - left) - text_width) / 2 - bbox[0]
+        line_top = y + (line_height - text_height) / 2 + optical_offset
+        draw.text((x, line_top - bbox[1]), line, fill=options["text_color"], font=caption_font)
+        y += line_height + line_gap
     image.convert("RGB").save(target)
 
 
@@ -603,56 +987,70 @@ def ffmpeg_concat(job: dict[str, Any], job_path: Path) -> str | None:
         for slide in job["slides"]:
             image = ROOT / slide["preview"].lstrip("/")
             audio = job_path / f"voice-{slide['index']:03}.wav"
-            if not audio.exists() or not wav_duration(audio):
+            audio_duration = wav_duration(audio)
+            if not audio.exists() or not audio_duration:
                 continue
             temp_audio = temp_path / f"voice_{slide['index']:03}.wav"
             shutil.copyfile(audio, temp_audio)
-            cues = slide.get("cues") or [{"start": 0, "end": slide.get("duration", 2.2), "text": slide.get("notes") or slide.get("title") or ""}]
-            for cue_index, cue in enumerate(cues, start=1):
+            cues = []
+            for cue in slide.get("cues") or []:
                 start = max(0.0, float(cue.get("start", 0)))
-                end = max(start + 0.2, float(cue.get("end", start + 2.2)))
-                duration = round(end - start, 3)
+                end = min(audio_duration, max(start, float(cue.get("end", start))))
+                if end - start >= 0.15:
+                    cues.append({"start": start, "end": end, "text": str(cue.get("text", ""))})
+            if not cues:
+                cues = [{"start": 0.0, "end": audio_duration, "text": slide.get("notes") or slide.get("title") or ""}]
+
+            image_list = temp_path / f"slide_{slide['index']:03}_images.txt"
+            segment = temp_path / f"segment_{slide['index']:03}.mp4"
+            frame_paths = []
+            image_lines = []
+            for cue_index, cue in enumerate(cues, start=1):
+                duration = max(0.15, round(cue["end"] - cue["start"], 3))
                 temp_image = temp_path / f"slide_{slide['index']:03}_{cue_index:03}.png"
-                segment = temp_path / f"segment_{slide['index']:03}_{cue_index:03}.mp4"
                 render_subtitle_frame(image, str(cue.get("text", "")), temp_image, subtitle_style)
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-loop",
-                        "1",
-                        "-t",
-                        str(duration),
-                        "-i",
-                        str(temp_image),
-                        "-ss",
-                        str(start),
-                        "-t",
-                        str(duration),
-                        "-i",
-                        str(temp_audio),
-                        "-shortest",
-                        "-vf",
-                        "scale=1280:720",
-                        "-c:v",
-                        "libx264",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:a",
-                        "aac",
-                        str(segment),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                segments.append(segment)
+                frame_paths.append(temp_image)
+                image_lines.append(f"file '{temp_image.as_posix()}'\n")
+                image_lines.append(f"duration {duration}\n")
+            image_lines.append(f"file '{frame_paths[-1].as_posix()}'\n")
+            image_list.write_text("".join(image_lines), encoding="utf-8")
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(image_list),
+                    "-i",
+                    str(temp_audio),
+                    "-shortest",
+                    "-vf",
+                    "scale=1280:720,fps=25",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    str(segment),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            segments.append(segment)
         if not segments:
             return None
         concat_file.write_text("".join(f"file '{segment.as_posix()}'\n" for segment in segments), encoding="utf-8")
         temp_output = temp_path / "presentation-video.mp4"
         subprocess.run(
-            [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", str(temp_output)],
+            [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart", str(temp_output)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -666,13 +1064,20 @@ def create_job(upload: Path) -> dict[str, Any]:
     job_path = JOB_DIR / job_id
     job_path.mkdir(parents=True, exist_ok=True)
     slides_raw = parse_pptx(upload)
-    used_powerpoint_preview = try_export_powerpoint_previews(upload, job_id, job_path)
+    used_real_preview, preview_source, preview_export_error = export_real_previews(upload, job_id, job_path, len(slides_raw))
+    final_preview_error = ""
+    if used_real_preview:
+        final_preview_error = preview_sequence_error(job_path, len(slides_raw))
+        if final_preview_error:
+            rebuild_safe_previews(job_id, slides_raw, job_path)
+            used_real_preview = False
+            preview_source = "xml"
     slides: list[Slide] = []
     for slide in slides_raw:
         script = slide["notes"] or slide["body_text"]
         duration = estimate_duration(script)
         preview_path = job_path / f"slide-{int(slide['index']):03}.png"
-        preview = f"/data/jobs/{job_id}/{preview_path.name}" if used_powerpoint_preview and preview_path.exists() else create_preview(job_id, slide, job_path)
+        preview = f"/data/jobs/{job_id}/{preview_path.name}" if used_real_preview and preview_path.exists() else create_preview(job_id, slide, job_path)
         slides.append(
             Slide(
                 index=int(slide["index"]),
@@ -692,10 +1097,14 @@ def create_job(upload: Path) -> dict[str, Any]:
         "slides": [slide.__dict__ for slide in slides],
         "status": "analyzed",
         "video": None,
+        "preview_source": preview_source or "xml",
         "warnings": [],
     }
-    if not used_powerpoint_preview and not job["dependencies"]["libreoffice"]:
-        add_warning(job, "未检测到 LibreOffice/PowerPoint 自动化，当前预览为 PPTX XML 简化渲染。")
+    if not used_real_preview:
+        reason = final_preview_error or preview_export_error
+        readable_reason = readable_export_error(reason)
+        suffix = f"原因：{readable_reason}" if readable_reason else ""
+        add_warning(job, f"真实 PPT 页面导出未通过严格对齐校验，已自动切换为安全预览，保证页面、备注口播稿和视频时间轴一一对应。{suffix}")
     if not any(slide.notes for slide in slides):
         add_warning(job, "未检测到备注区逐页演讲稿，已临时使用页面文字生成字幕时间轴。")
     save_job(job)
@@ -710,7 +1119,17 @@ def load_job(job_id: str) -> dict[str, Any] | None:
     path = JOB_DIR / job_id / "job.json"
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    job = json.loads(path.read_text(encoding="utf-8"))
+    for slide in job.get("slides", []):
+        index = int(slide.get("index", 0) or 0)
+        if index:
+            slide["notes"] = clean_notes_text(slide.get("notes", ""), index)
+            slide["body_text"] = clean_notes_text(slide.get("body_text", ""), index)
+            slide["cues"] = [
+                cue for cue in slide.get("cues", [])
+                if normalize_text(str(cue.get("text", ""))) != str(index)
+            ]
+    return job
 
 
 def synthesize_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -720,6 +1139,9 @@ def synthesize_job(job: dict[str, Any]) -> dict[str, Any]:
     job["subtitle_options"] = subtitle_options(job.get("subtitle_options"))
     audio_count = 0
     for slide in job["slides"]:
+        slide_index = int(slide.get("index", 0) or 0)
+        slide["notes"] = clean_notes_text(slide.get("notes", ""), slide_index) if slide_index else slide.get("notes", "")
+        slide["body_text"] = clean_notes_text(slide.get("body_text", ""), slide_index) if slide_index else slide.get("body_text", "")
         text = slide["notes"] or slide["body_text"]
         audio_path = job_path / f"voice-{slide['index']:03}.wav"
         wrote_audio = write_azure_wav(text, audio_path, options) or write_edge_wav(text, audio_path, options) or write_sapi_wav(text, audio_path, options)
@@ -733,6 +1155,13 @@ def synthesize_job(job: dict[str, Any]) -> dict[str, Any]:
         else:
             slide["audio"] = None
     try:
+        preview_error = preview_sequence_error(job_path, len(job.get("slides", [])))
+        if job.get("preview_source") != "xml" and preview_error:
+            add_warning(job, f"页面序列校验失败：{preview_error}为避免视频错位，请重新分析文件后再生成视频。")
+            job["video"] = None
+            job["status"] = "audio-ready" if audio_count else "analyzed"
+            save_job(job)
+            return job
         job["video"] = ffmpeg_concat(job, job_path)
     except (subprocess.SubprocessError, OSError) as exc:
         add_warning(job, f"视频合成失败：{exc}")
@@ -832,8 +1261,9 @@ class AppHandler(SimpleHTTPRequestHandler):
 def main() -> None:
     ensure_dirs()
     port = int(os.environ.get("PORT", "8000"))
-    server = ThreadingHTTPServer(("127.0.0.1", port), AppHandler)
-    print(f"Listening on http://127.0.0.1:{port}")
+    host = os.environ.get("HOST", "127.0.0.1")
+    server = ThreadingHTTPServer((host, port), AppHandler)
+    print(f"Listening on http://{host}:{port}", flush=True)
     server.serve_forever()
 
 

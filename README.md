@@ -27,6 +27,18 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 http://127.0.0.1:8000
 ```
 
+局域网访问：
+
+```powershell
+.\start-lan.cmd
+```
+
+然后在同一 Wi-Fi/局域网的其他设备上打开：
+
+```text
+http://这台电脑的局域网IP:8000
+```
+
 ## 自然语音配置
 
 推荐配置 Azure Neural TTS：
